@@ -7,6 +7,7 @@ import (
 	"io"
 	"math"
 	"net"
+	"os"
 	"strings"
 	"sync"
 	"time"
@@ -15,6 +16,7 @@ import (
 	"github.com/datarhei/gosrt/congestion"
 	"github.com/datarhei/gosrt/congestion/live"
 	"github.com/datarhei/gosrt/crypto"
+	"github.com/datarhei/gosrt/fec"
 	"github.com/datarhei/gosrt/packet"
 )
 
@@ -190,7 +192,10 @@ type srtConn struct {
 	tsbpdWrapPeriod     bool
 	tsbpdTimeBaseOffset uint64 // microseconds
 	tsbpdDelay          uint64 // microseconds
-	tsbpdDrift          uint64 // microseconds
+	tsbpdPeerOffset     int64  // microseconds
+	havePeerOffset      bool
+	tsbpdDrift          int64 // microseconds
+	driftTracer         *driftTracer
 	peerTsbpdDelay      uint64 // microseconds
 	dropThreshold       uint64 // microseconds
 
@@ -206,6 +211,11 @@ type srtConn struct {
 	readQueue  chan packet.Packet
 	readBuffer bytes.Buffer
 
+	deadlineLock   sync.Mutex
+	readDeadline   time.Time
+	writeDeadline  time.Time
+	readDeadlineCh chan struct{}
+
 	onSend     func(p packet.Packet)
 	onShutdown func(*srtConn)
 
@@ -214,6 +224,10 @@ type srtConn struct {
 	// Congestion control
 	recv congestion.Receiver
 	snd  congestion.Sender
+
+	// FEC
+	fecGen *fec.Generator
+	fecRec *fec.Reconstructor
 
 	// context of all channels and routines
 	ctx       context.Context
@@ -308,6 +322,11 @@ func newSRTConn(config srtConnConfig) *srtConn {
 	}
 
 	c.readQueue = make(chan packet.Packet, 1024)
+	c.readDeadlineCh = make(chan struct{})
+
+	if c.config.DriftTracer {
+		c.driftTracer = newDriftTracer()
+	}
 
 	c.peerIdleTimeout = time.AfterFunc(c.config.PeerIdleTimeout, func() {
 		c.log("connection:close", func() string {
@@ -326,6 +345,8 @@ func newSRTConn(config srtConnConfig) *srtConn {
 		InitialSequenceNumber: c.initialPacketSequenceNumber,
 		PeriodicACKInterval:   10_000,
 		PeriodicNAKInterval:   20_000,
+		MaxDropDistance:       c.config.FC,
+		ReorderTolerance:      c.config.LossMaxTTL,
 		OnSendACK:             c.sendACK,
 		OnSendNAK:             c.sendNAK,
 		OnDeliver:             c.deliver,
@@ -347,6 +368,16 @@ func newSRTConn(config srtConnConfig) *srtConn {
 		OverheadBW:            c.config.OverheadBW,
 		OnDeliver:             c.pop,
 	})
+
+	if len(c.config.PacketFilter) > 0 {
+		fecCfg, err := fec.ParseConfig(c.config.PacketFilter)
+		if err == nil {
+			c.fecGen = fec.NewGenerator(fecCfg)
+			c.fecRec = fec.NewReconstructor(fecCfg)
+		} else {
+			c.log("connection:error", func() string { return fmt.Sprintf("invalid FEC config: %s", err) })
+		}
+	}
 
 	c.ctx, c.cancelCtx = context.WithCancel(context.Background())
 
@@ -437,10 +468,53 @@ func (c *srtConn) ticker(ctx context.Context) {
 
 func (c *srtConn) ReadPacket() (packet.Packet, error) {
 	var p packet.Packet
-	select {
-	case <-c.ctx.Done():
-		return nil, io.EOF
-	case p = <-c.readQueue:
+	var timer *time.Timer
+	defer func() {
+		if timer != nil {
+			timer.Stop()
+		}
+	}()
+
+	for {
+		deadline, deadlineChanged := c.readDeadlineState()
+
+		var timeoutCh <-chan time.Time
+		if !deadline.IsZero() {
+			d := time.Until(deadline)
+			if d <= 0 {
+				return nil, os.ErrDeadlineExceeded
+			}
+			if timer == nil {
+				timer = time.NewTimer(d)
+			} else {
+				if !timer.Stop() {
+					select {
+					case <-timer.C:
+					default:
+					}
+				}
+				timer.Reset(d)
+			}
+			timeoutCh = timer.C
+		} else if timer != nil {
+			if !timer.Stop() {
+				select {
+				case <-timer.C:
+				default:
+				}
+			}
+		}
+
+		select {
+		case <-c.ctx.Done():
+			return nil, io.EOF
+		case <-timeoutCh:
+			return nil, os.ErrDeadlineExceeded
+		case <-deadlineChanged:
+			continue
+		case p = <-c.readQueue:
+		}
+		break
 	}
 
 	if p.Header().PacketSequenceNumber.Gt(c.debug.expectedReadPacketSequenceNumber) {
@@ -496,6 +570,10 @@ func (c *srtConn) WritePacket(p packet.Packet) error {
 }
 
 func (c *srtConn) Write(b []byte) (int, error) {
+	if c.writeDeadlineExpired() {
+		return 0, os.ErrDeadlineExceeded
+	}
+
 	c.writeBuffer.Write(b)
 
 	for {
@@ -601,6 +679,14 @@ func (c *srtConn) pop(p packet.Packet) {
 
 	// Send the packet on the wire
 	c.onSend(p)
+
+	if c.fecGen != nil && !p.Header().IsControlPacket {
+		fecPkts := c.fecGen.AddPacket(p)
+		for _, fecPkt := range fecPkts {
+			c.log("fec:send:dump", func() string { return fecPkt.Dump() })
+			c.onSend(fecPkt)
+		}
+	}
 }
 
 // networkQueueReader reads the packets from the network queue in order to process them.
@@ -667,6 +753,8 @@ func (c *srtConn) handlePacket(p packet.Packet) {
 			c.handleShutdown(p)
 		} else if header.ControlType == packet.CTRLTYPE_NAK {
 			c.handleNAK(p)
+		} else if header.ControlType == packet.CRTLTYPE_DROPREQ {
+			c.handleDropReq(p)
 		} else if header.ControlType == packet.CTRLTYPE_ACK {
 			c.handleACK(p)
 		} else if header.ControlType == packet.CTRLTYPE_ACKACK {
@@ -709,7 +797,24 @@ func (c *srtConn) handlePacket(p packet.Packet) {
 	// "An FEC control packet is distinguished from a regular data packet by having
 	// its message number equal to 0. This value isn't normally used in SRT (message
 	// numbers start from 1, increment to a maximum, and then roll back to 1)."
-	if header.MessageNumber == 0 {
+	// Process FEC filter
+	if c.fecRec != nil {
+		recoveredPkts := c.fecRec.AddPacket(p)
+
+		if header.MessageNumber == 0 {
+			c.log("connection:filter", func() string { return "processed FEC filter control packet" })
+			for _, recPkt := range recoveredPkts {
+				c.log("connection:filter", func() string { return fmt.Sprintf("recovered packet %d", recPkt.Header().PacketSequenceNumber.Val()) })
+				c.handlePacket(recPkt)
+			}
+			return
+		}
+
+		for _, recPkt := range recoveredPkts {
+			c.log("connection:filter", func() string { return fmt.Sprintf("recovered packet %d", recPkt.Header().PacketSequenceNumber.Val()) })
+			c.handlePacket(recPkt)
+		}
+	} else if header.MessageNumber == 0 {
 		c.log("connection:filter", func() string { return "dropped FEC filter control packet" })
 		return
 	}
@@ -728,37 +833,125 @@ func (c *srtConn) handlePacket(p packet.Packet) {
 		}
 	}
 
-	tsbpdTimeBaseOffset := c.tsbpdTimeBaseOffset
-	if c.tsbpdWrapPeriod {
-		if header.Timestamp < (30 * 1000000) {
-			tsbpdTimeBaseOffset += uint64(packet.MAX_TIMESTAMP) + 1
-		}
+	tsbpdTimeBaseOffset := c.getTsbpdTimeBaseOffset(header.Timestamp)
+
+	// The offset between the clock of the peer and the local clock is taken from the first original data packet,
+	// such that it is delivered after the TSBPD delay from its arrival. The time of the handshake can't be used for
+	// that, because the peer may use a different clock for the timestamps of the handshake and the data packets.
+	if !c.havePeerOffset && !header.RetransmittedPacketFlag {
+		c.tsbpdPeerOffset = int64(c.getTimestamp()) - int64(tsbpdTimeBaseOffset+uint64(header.Timestamp))
+		c.havePeerOffset = true
+
+		c.log("connection:tsbpd", func() string {
+			return fmt.Sprintf("peer clock offset=%dus", c.tsbpdPeerOffset)
+		})
 	}
 
-	header.PktTsbpdTime = c.tsbpdTimeBase + tsbpdTimeBaseOffset + uint64(header.Timestamp) + c.tsbpdDelay + c.tsbpdDrift
+	header.PktTsbpdTime = uint64(int64(c.tsbpdTimeBase+tsbpdTimeBaseOffset+uint64(header.Timestamp)+c.tsbpdDelay) + c.tsbpdPeerOffset + c.tsbpdDrift)
 
 	c.log("data:recv:dump", func() string { return p.Dump() })
+
+	// As libsrt, packets that can't be decrypted and unencrypted packets on an encrypted
+	// connection are dropped.
+	undecrypted := false
 
 	c.cryptoLock.Lock()
 	if c.crypto != nil {
 		if header.KeyBaseEncryptionFlag != 0 {
 			if err := c.crypto.EncryptOrDecryptPayload(p.Data(), header.KeyBaseEncryptionFlag, header.PacketSequenceNumber.Val()); err != nil {
-				c.statisticsLock.Lock()
-				c.statistics.pktRecvUndecrypt++
-				c.statistics.byteRecvUndecrypt += p.Len()
-				c.statisticsLock.Unlock()
+				undecrypted = true
 			}
 		} else {
-			c.statisticsLock.Lock()
-			c.statistics.pktRecvUndecrypt++
-			c.statistics.byteRecvUndecrypt += p.Len()
-			c.statisticsLock.Unlock()
+			undecrypted = true
 		}
 	}
 	c.cryptoLock.Unlock()
 
+	if undecrypted {
+		c.statisticsLock.Lock()
+		c.statistics.pktRecvUndecrypt++
+		c.statistics.byteRecvUndecrypt += p.Len()
+		c.statisticsLock.Unlock()
+
+		c.log("data:recv:undecrypted", func() string {
+			return fmt.Sprintf("dropped packet %d, it can't be decrypted", header.PacketSequenceNumber.Val())
+		})
+
+		// The packet holds its place in the sequence, it is neither reported as missing nor delivered
+		if dropper, ok := c.recv.(congestion.ReceiverPacketDropper); ok {
+			dropper.PushDropped(p)
+		} else {
+			p.Decommission()
+		}
+
+		return
+	}
+
 	// Put the packet into receive congestion control
 	c.recv.Push(p)
+}
+
+// getTsbpdTimeBaseOffset returns the offset to the TSBPD time base for a packet with the given timestamp,
+// taking into account the wrapping of the timestamp.
+func (c *srtConn) getTsbpdTimeBaseOffset(timestamp uint32) uint64 {
+	tsbpdTimeBaseOffset := c.tsbpdTimeBaseOffset
+	if c.tsbpdWrapPeriod {
+		if timestamp < (30 * 1000000) {
+			tsbpdTimeBaseOffset += uint64(packet.MAX_TIMESTAMP) + 1
+		}
+	}
+
+	return tsbpdTimeBaseOffset
+}
+
+// controlBaseTime returns the time of the timestamp of a control packet on the local time base. The wrap period
+// of the timestamps is tracked with the data packets, but the timestamps of control packets may be ahead of the
+// data packets, e.g. by the time the data packets spend in the queue of the sender. Near a wrap of the timestamp,
+// the wrap period may not match the control packet. Therefore, the wrap that brings the time closest to the
+// arrival of the control packet is taken.
+func (c *srtConn) controlBaseTime(timestamp uint32, arrival int64) int64 {
+	wrap := int64(packet.MAX_TIMESTAMP) + 1
+	base := int64(c.tsbpdTimeBase+c.tsbpdTimeBaseOffset+uint64(timestamp)) + c.tsbpdPeerOffset
+
+	best := base
+	for _, t := range []int64{base - wrap, base + wrap} {
+		if abs64(arrival-t) < abs64(arrival-best) {
+			best = t
+		}
+	}
+
+	return best
+}
+
+func abs64(x int64) int64 {
+	if x < 0 {
+		return -x
+	}
+
+	return x
+}
+
+// addDriftSample adds a sample to the drift tracer from an ACKACK with the given timestamp and
+// the RTT measured with it. If the drift has been updated, the TSBPD time of the following packets
+// will be corrected accordingly.
+func (c *srtConn) addDriftSample(timestamp uint32, rtt time.Duration) {
+	// The drift is relative to the offset of the peer's clock, which is known with the first data packet.
+	if !c.havePeerOffset {
+		return
+	}
+
+	arrival := int64(c.tsbpdTimeBase + c.getTimestamp())
+	pktBaseTime := c.controlBaseTime(timestamp, arrival)
+
+	if !c.driftTracer.addSample(arrival, pktBaseTime, rtt.Microseconds()) {
+		return
+	}
+
+	c.tsbpdDrift = c.driftTracer.correction()
+
+	c.log("connection:tsbpd", func() string {
+		return fmt.Sprintf("drift=%dus base shift=%dus correction=%dus", c.driftTracer.drift, c.driftTracer.baseShift, c.tsbpdDrift)
+	})
 }
 
 // handleKeepAlive resets the idle timeout and sends a keepalive to the peer.
@@ -824,6 +1017,23 @@ func (c *srtConn) handleACK(p packet.Packet) {
 	}
 }
 
+// handleDropReq stops requesting packets that the sender can no longer resend.
+func (c *srtConn) handleDropReq(p packet.Packet) {
+	c.log("control:recv:DROPREQ:dump", func() string { return p.Dump() })
+	cif := &packet.CIFDropReq{}
+	if err := p.UnmarshalCIF(cif); err != nil {
+		c.statisticsLock.Lock()
+		c.statistics.pktRecvInvalid++
+		c.statisticsLock.Unlock()
+		c.log("control:recv:DROPREQ:error", func() string { return fmt.Sprintf("invalid DROPREQ: %s", err) })
+		return
+	}
+	c.log("control:recv:DROPREQ:cif", func() string { return cif.String() })
+	if dropper, ok := c.recv.(congestion.ReceiverDropper); ok {
+		dropper.Drop(cif.FirstPacketSequenceNumber, cif.LastPacketSequenceNumber)
+	}
+}
+
 // handleNAK forwards the lost sequence number to the congestion control.
 func (c *srtConn) handleNAK(p packet.Packet) {
 	c.log("control:recv:NAK:dump", func() string { return p.Dump() })
@@ -861,7 +1071,13 @@ func (c *srtConn) handleACKACK(p packet.Packet) {
 	// p.typeSpecific is the ACKNumber
 	if ack, ok := c.ackNumbers[p.Header().TypeSpecific]; ok {
 		// 4.10.  Round-Trip Time Estimation
-		c.recalculateRTT(time.Since(ack.timestamp))
+		rtt := time.Since(ack.timestamp)
+		c.recalculateRTT(rtt)
+
+		// The ACKACK is also used to trace the clock drift
+		if c.driftTracer != nil {
+			c.addDriftSample(p.Header().Timestamp, rtt)
+		}
 
 		// Remember what the peer has confirmed, so that sendACK can drop a
 		// periodic ACK that would repeat it.
@@ -914,6 +1130,11 @@ func (c *srtConn) handleHSRequest(p packet.Packet) {
 
 	c.log("control:recv:HSReq:cif", func() string { return cif.String() })
 
+	if c.version != 4 {
+		// Ignore such requests if this is not a v4 connection
+		return
+	}
+
 	// Check for version
 	if cif.SRTVersion < 0x010200 || cif.SRTVersion >= 0x010300 {
 		c.log("control:recv:HSReq:error", func() string { return fmt.Sprintf("unsupported version: %#08x", cif.SRTVersion) })
@@ -964,15 +1185,21 @@ func (c *srtConn) handleHSRequest(p packet.Packet) {
 		return
 	}
 
-	if cif.SRTFlags.PACKET_FILTER {
-		c.log("control:recv:HSReq:error", func() string { return "PACKET_FILTER flag is set" })
+	if cif.SRTFlags.PACKET_FILTER && len(c.config.PacketFilter) == 0 {
+		c.log("control:recv:HSReq:error", func() string { return "Peer set PACKET_FILTER but local does not support it" })
+		c.close()
+		return
+	} else if !cif.SRTFlags.PACKET_FILTER && len(c.config.PacketFilter) > 0 {
+		c.log("control:recv:HSReq:error", func() string { return "Local requires PACKET_FILTER but peer did not set it" })
 		c.close()
 		return
 	}
 
 	recvTsbpdDelay := max(cif.SendTSBPDDelay, uint16(c.config.ReceiverLatency.Milliseconds()))
 
+	c.statisticsLock.Lock()
 	c.tsbpdDelay = uint64(recvTsbpdDelay) * 1000
+	c.statisticsLock.Unlock()
 
 	cif.RecvTSBPDDelay = 0
 	cif.SendTSBPDDelay = recvTsbpdDelay
@@ -1001,68 +1228,75 @@ func (c *srtConn) handleHSResponse(p packet.Packet) {
 
 	c.log("control:recv:HSRes:cif", func() string { return cif.String() })
 
-	if c.version == 4 {
-		// Check for version
-		if cif.SRTVersion < 0x010200 || cif.SRTVersion >= 0x010300 {
-			c.log("control:recv:HSRes:error", func() string { return fmt.Sprintf("unsupported version: %#08x", cif.SRTVersion) })
-			c.close()
-			return
-		}
-
-		// TSBPDSND is not relevant from the receiver
-		// PERIODICNAK is the sender's decision, we don't care, but will handle them
-
-		// Check the required SRT flags
-		if !cif.SRTFlags.TSBPDRCV {
-			c.log("control:recv:HSRes:error", func() string { return "TSBPDRCV flag must be set" })
-			c.close()
-
-			return
-		}
-
-		if !cif.SRTFlags.TLPKTDROP {
-			c.log("control:recv:HSRes:error", func() string { return "TLPKTDROP flag must be set" })
-			c.close()
-
-			return
-		}
-
-		if !cif.SRTFlags.CRYPT {
-			c.log("control:recv:HSRes:error", func() string { return "CRYPT flag must be set" })
-			c.close()
-
-			return
-		}
-
-		if !cif.SRTFlags.REXMITFLG {
-			c.log("control:recv:HSRes:error", func() string { return "REXMITFLG flag must be set" })
-			c.close()
-
-			return
-		}
-
-		// These flag was introduced in HSv5 and should not be set in HSv4
-		if cif.SRTFlags.STREAM {
-			c.log("control:recv:HSReq:error", func() string { return "STREAM flag is set" })
-			c.close()
-			return
-		}
-
-		if cif.SRTFlags.PACKET_FILTER {
-			c.log("control:recv:HSReq:error", func() string { return "PACKET_FILTER flag is set" })
-			c.close()
-			return
-		}
-
-		sendTsbpdDelay := max(cif.SendTSBPDDelay, uint16(c.config.PeerLatency.Milliseconds()))
-
-		c.dropThreshold = max(uint64(float64(sendTsbpdDelay)*1.25)+uint64(c.config.SendDropDelay.Microseconds()), uint64(time.Second.Microseconds()))
-		c.dropThreshold += 20_000
-
-		c.snd.SetDropThreshold(c.dropThreshold)
-
-		c.stopHSRequests()
+	if c.version != 4 {
+		// Ignore such responses if this is not a v4 connection
+		return
 	}
+
+	// Check for version
+	if cif.SRTVersion < 0x010200 || cif.SRTVersion >= 0x010300 {
+		c.log("control:recv:HSRes:error", func() string { return fmt.Sprintf("unsupported version: %#08x", cif.SRTVersion) })
+		c.close()
+		return
+	}
+
+	// TSBPDSND is not relevant from the receiver
+	// PERIODICNAK is the sender's decision, we don't care, but will handle them
+
+	// Check the required SRT flags
+	if !cif.SRTFlags.TSBPDRCV {
+		c.log("control:recv:HSRes:error", func() string { return "TSBPDRCV flag must be set" })
+		c.close()
+
+		return
+	}
+
+	if !cif.SRTFlags.TLPKTDROP {
+		c.log("control:recv:HSRes:error", func() string { return "TLPKTDROP flag must be set" })
+		c.close()
+
+		return
+	}
+
+	if !cif.SRTFlags.CRYPT {
+		c.log("control:recv:HSRes:error", func() string { return "CRYPT flag must be set" })
+		c.close()
+
+		return
+	}
+
+	if !cif.SRTFlags.REXMITFLG {
+		c.log("control:recv:HSRes:error", func() string { return "REXMITFLG flag must be set" })
+		c.close()
+
+		return
+	}
+
+	// These flag was introduced in HSv5 and should not be set in HSv4
+	if cif.SRTFlags.STREAM {
+		c.log("control:recv:HSReq:error", func() string { return "STREAM flag is set" })
+		c.close()
+		return
+	}
+
+	if cif.SRTFlags.PACKET_FILTER && len(c.config.PacketFilter) == 0 {
+		c.log("control:recv:HSRes:error", func() string { return "Peer set PACKET_FILTER but local does not support it" })
+		c.close()
+		return
+	} else if !cif.SRTFlags.PACKET_FILTER && len(c.config.PacketFilter) > 0 {
+		c.log("control:recv:HSRes:error", func() string { return "Local requires PACKET_FILTER but peer did not set it" })
+		c.close()
+		return
+	}
+
+	sendTsbpdDelay := max(cif.SendTSBPDDelay, uint16(c.config.PeerLatency.Milliseconds()))
+
+	c.dropThreshold = max(uint64(float64(sendTsbpdDelay)*1.25)+uint64(c.config.SendDropDelay.Microseconds()), uint64(time.Second.Microseconds()))
+	c.dropThreshold += 20_000
+
+	c.snd.SetDropThreshold(c.dropThreshold)
+
+	c.stopHSRequests()
 }
 
 // handleKMRequest checks if the key material is valid and responds with a KM response.
@@ -1241,8 +1475,7 @@ func (c *srtConn) sendNAK(list []circular.Number) {
 }
 
 // sendACK sends an ACK to the peer with the given sequence number. A full ACK
-// that would only repeat what the peer has already confirmed is dropped, see
-// dropRepeatedACK.
+// that repeats an unchanged sequence is deferred according to dropRepeatedACK.
 func (c *srtConn) sendACK(seq circular.Number, lite bool) {
 	c.ackLock.Lock()
 	defer c.ackLock.Unlock()
@@ -1304,20 +1537,23 @@ func (c *srtConn) sendACK(seq circular.Number, lite bool) {
 	c.pop(p)
 }
 
-// dropRepeatedACK reports whether a full ACK for seq would tell the peer only
-// what it already knows, in which case it is not worth a packet.
+// dropRepeatedACK reports whether a full ACK for seq can be deferred without
+// removing the bounded control traffic that keeps an idle peer reachable.
 //
 // The periodic ACK is paced by a 10 ms timer rather than by traffic, so a
 // connection carrying a couple of packets per second still produces ~100 ACKs
 // per second. Each is 72 bytes on the wire once IPv4 and UDP are counted, and
 // each obliges the sender to answer with a 44 byte ACKACK. On a low bitrate
-// live link — a 1 fps camera on a cellular or satellite uplink, say — that
+// live link (a 1 fps camera on a cellular or satellite uplink, for example) that
 // exchange costs several times what the media does, in both directions.
 //
 // libsrt suppresses the repeats: CUDT::sendCtrlAck() returns early when the
 // sequence number has not advanced since the last ACKACK, and lets the
 // remaining repeats through no more than once per RTT + 4 RTTVar. This is the
-// same rule. Anything that acknowledges new data is always sent.
+// same rule for unconfirmed ACKs. A confirmed repeat is sent at most once per
+// second: gosrt does not initiate idle KEEPALIVE packets, so suppressing every
+// confirmed repeat lets two idle gosrt peers reach their peer-idle deadlines.
+// Anything that acknowledges new data is always sent.
 //
 // The caller must hold ackLock.
 func (c *srtConn) dropRepeatedACK(seq circular.Number) bool {
@@ -1326,11 +1562,11 @@ func (c *srtConn) dropRepeatedACK(seq circular.Number) bool {
 	}
 
 	if c.haveACKedACK && seq.Equals(c.lastACKedACK) {
-		return true // the peer has already confirmed exactly this
+		return time.Since(c.lastSentACKTime) < time.Second
 	}
 
 	// Unconfirmed: either the ACK or its ACKACK may have been lost, so keep
-	// repeating — but at the RTT, not at the 10 ms tick.
+	// repeating at the RTT instead of the 10 ms tick.
 	repeatAfter := time.Duration(c.rtt.RTT()+4*c.rtt.RTTVar()) * time.Microsecond
 
 	return time.Since(c.lastSentACKTime) < repeatAfter
@@ -1346,6 +1582,28 @@ func (c *srtConn) sendACKACK(ackSequence uint32) {
 	p.Header().Timestamp = c.getTimestampForPacket()
 
 	p.Header().TypeSpecific = ackSequence
+
+	// Four bytes of zero padding, to match libsrt.
+	//
+	// An ACKACK carries no control information of its own — the ACK
+	// sequence number travels in the header's Type-specific Information
+	// field above — so by the RFC it needs no payload. libsrt, however,
+	// rejects a control packet with a zero-length payload and logs an
+	// error for every ACKACK it receives:
+	//
+	//	EPE: incoming UMSG: 6 INVALID SIZE: 0
+	//	     (expected > 0 and aligned to 4 bytes)
+	//
+	// At one ACK every 10 ms that is several error lines a second in the
+	// log of every libsrt peer, which buries real transport errors.
+	//
+	// libsrt pads its own ACKACK, KEEPALIVE and SHUTDOWN with a 4-byte
+	// m_extra_pad for the same reason (srtcore/packet.cpp: "control info
+	// field should be none but writev does not allow this"), and this
+	// package already does exactly this for SHUTDOWN, where
+	// CIFShutdown.Marshal writes four zero bytes. This brings ACKACK in
+	// line with both.
+	p.SetData(make([]byte, 4))
 
 	c.log("control:send:ACKACK:dump", func() string { return p.Dump() })
 
@@ -1378,8 +1636,8 @@ func (c *srtConn) sendHSRequest() {
 			TLPKTDROP:     true,  // must be set in live mode
 			PERIODICNAK:   false, // not relevant for us as sender
 			REXMITFLG:     true,  // must alwasy be set
-			STREAM:        false, // has been introducet in HSv5
-			PACKET_FILTER: false, // has been introducet in HSv5
+			STREAM:        false,
+			PACKET_FILTER: len(c.config.PacketFilter) > 0,
 		},
 		RecvTSBPDDelay: 0,
 		SendTSBPDDelay: uint16(c.config.ReceiverLatency.Milliseconds()),
@@ -1484,6 +1742,48 @@ func (c *srtConn) log(topic string, message func() string) {
 	c.logger.Print(topic, c.socketId, 2, message)
 }
 
-func (c *srtConn) SetDeadline(t time.Time) error      { return nil }
-func (c *srtConn) SetReadDeadline(t time.Time) error  { return nil }
-func (c *srtConn) SetWriteDeadline(t time.Time) error { return nil }
+func (c *srtConn) SetDeadline(t time.Time) (err error) {
+	if err := c.SetReadDeadline(t); err != nil {
+		return err
+	}
+
+	if err := c.SetWriteDeadline(t); err != nil {
+		return err
+	}
+
+	return
+}
+
+func (c *srtConn) SetReadDeadline(t time.Time) error {
+	c.deadlineLock.Lock()
+	defer c.deadlineLock.Unlock()
+
+	c.readDeadline = t
+	close(c.readDeadlineCh)
+	c.readDeadlineCh = make(chan struct{})
+
+	return nil
+}
+
+func (c *srtConn) SetWriteDeadline(t time.Time) error {
+	c.deadlineLock.Lock()
+	defer c.deadlineLock.Unlock()
+
+	c.writeDeadline = t
+
+	return nil
+}
+
+func (c *srtConn) readDeadlineState() (time.Time, <-chan struct{}) {
+	c.deadlineLock.Lock()
+	defer c.deadlineLock.Unlock()
+
+	return c.readDeadline, c.readDeadlineCh
+}
+
+func (c *srtConn) writeDeadlineExpired() bool {
+	c.deadlineLock.Lock()
+	defer c.deadlineLock.Unlock()
+
+	return !c.writeDeadline.IsZero() && !time.Now().Before(c.writeDeadline)
+}
